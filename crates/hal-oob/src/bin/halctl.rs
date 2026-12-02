@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const DEFAULT_PEERS_CONFIG: &str = "/usr/local/etc/hal-os/gateway-peers.toml";
 const DEFAULT_SECRETS_FILE: &str = "/usr/local/etc/hal-os/secrets.env";
 const DEFAULT_GATEWAY_ADDR: &str = "10.99.0.1:9443";
+const DEFAULT_RUNS_DIR: &str = "/var/run/hal/runs";
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -34,7 +35,11 @@ Commands:
   lease preempt <resource_path> [--ttl-ms <ms>]
   audit verify [<path>]
   peer enroll --agent-id <id> --ip <ip_or_cidr>... [--gateway-addr <ip:port>] [--bundle-out <path>] [--peers-config <path>] [--secrets-file <path>] [--token-secret-env <ENV>] [--peer-key-env <ENV>] [--cert-sha256 <hex64>] [--paths <p1,p2>] [--ops <op1,op2>] [--max-tier <L0|L1|L2>] [--ttl <dur>] [--rate-limit <rpm>] [--token-budget <n>] [--wg-pubkey <key>] [--replace] [--json]
-  token mint --agent-id <id> [--out <path>] [--peers-config <path>] [--secrets-file <path>] [--token-secret-env <ENV>] [--paths <p1,p2>] [--ops <op1,op2>] [--max-tier <L0|L1|L2>] [--ttl <dur>] [--rate-limit <rpm>] [--token-budget <n>] [--json]"
+  token mint --agent-id <id> [--out <path>] [--peers-config <path>] [--secrets-file <path>] [--token-secret-env <ENV>] [--paths <p1,p2>] [--ops <op1,op2>] [--max-tier <L0|L1|L2>] [--ttl <dur>] [--rate-limit <rpm>] [--token-budget <n>] [--json]
+  run submit --prompt <text> [--agent-id <id>] [--episode <id>] [--max-steps <n>] [--runs-dir <dir>] [--json]
+  run list [--runs-dir <dir>] [--json]
+  run inspect <run_id> [--runs-dir <dir>] [--json]
+  run cancel <run_id> [--reason <text>] [--runs-dir <dir>] [--json]"
     );
 }
 
@@ -332,6 +337,127 @@ fn run_token_mint(args: &[String], initial_json: bool) -> Result<ExitCode, Strin
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_command_cli(sub: &str, args: &[String], initial_json: bool) -> Result<ExitCode, String> {
+    let mut json_out = initial_json;
+    let mut runs_dir = PathBuf::from(DEFAULT_RUNS_DIR);
+    let mut agent_id = "agent-vault".to_string();
+    let mut prompt: Option<String> = None;
+    let mut episode: Option<String> = None;
+    let mut max_steps: u32 = 12;
+    let mut reason: Option<String> = None;
+    let mut target_id: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--runs-dir" => runs_dir = PathBuf::from(take_opt(args, &mut i)?),
+            "--agent-id" => agent_id = take_opt(args, &mut i)?,
+            "--prompt" => prompt = Some(take_opt(args, &mut i)?),
+            "--episode" => episode = Some(take_opt(args, &mut i)?),
+            "--max-steps" => {
+                let raw = take_opt(args, &mut i)?;
+                max_steps = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --max-steps '{raw}': {e}"))?;
+            }
+            "--reason" => reason = Some(take_opt(args, &mut i)?),
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag in 'run {sub}': {other}"));
+            }
+            other => {
+                if target_id.is_none() {
+                    target_id = Some(other.to_string());
+                    i += 1;
+                } else {
+                    return Err(format!("unexpected argument '{other}' in 'run {sub}'"));
+                }
+            }
+        }
+    }
+
+    let ctrl = OobController::new("/var/run/hal/bus/oob.sock", "/pool/audit/hal-audit.log")
+        .with_runs_dir(&runs_dir);
+    let now_ms = now_unix_ms();
+
+    match sub {
+        "submit" => {
+            let p = prompt.ok_or_else(|| "run submit requires --prompt <text>".to_string())?;
+            let rec = ctrl
+                .submit_run(&agent_id, &p, episode.as_deref(), max_steps, now_ms)
+                .map_err(|e| e.to_string())?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "RUN_SUBMITTED run_id={} agent_id={} episode_id={} max_steps={}",
+                    rec.run_id, rec.agent_id, rec.episode_id, rec.max_steps
+                );
+            }
+        }
+        "list" => {
+            let runs = ctrl.list_runs().map_err(|e| e.to_string())?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"runs": runs}))
+                        .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("RUNS count={}", runs.len());
+                for r in runs {
+                    println!(
+                        "  - {} agent={} status={} steps={}/{} pending_approval={:?}",
+                        r.run_id,
+                        r.agent_id,
+                        r.status.as_label(),
+                        r.step_count,
+                        r.max_steps,
+                        r.pending_approval_id
+                    );
+                }
+            }
+        }
+        "inspect" => {
+            let id = target_id.ok_or_else(|| "run inspect requires <run_id>".to_string())?;
+            let rec = ctrl.get_run(&id).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?
+            );
+        }
+        "cancel" => {
+            let id = target_id.ok_or_else(|| "run cancel requires <run_id>".to_string())?;
+            let r = reason.as_deref().unwrap_or("cancelled via halctl");
+            let rec = ctrl.cancel_run(&id, r, now_ms).map_err(|e| e.to_string())?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "RUN_CANCELLED run_id={} status={}",
+                    rec.run_id,
+                    rec.status.as_label()
+                );
+            }
+        }
+        _ => return Err(format!("unknown 'run' subcommand '{sub}'")),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run() -> Result<ExitCode, String> {
     let args: Vec<String> = std::env::args().collect();
     if let Some((json_out, rest)) = match_subcommand(&args, "peer", "enroll") {
@@ -339,6 +465,11 @@ fn run() -> Result<ExitCode, String> {
     }
     if let Some((json_out, rest)) = match_subcommand(&args, "token", "mint") {
         return run_token_mint(rest, json_out);
+    }
+    for sub in ["submit", "list", "inspect", "cancel"] {
+        if let Some((json_out, rest)) = match_subcommand(&args, "run", sub) {
+            return run_command_cli(sub, rest, json_out);
+        }
     }
 
     let mut bus_socket = PathBuf::from("/var/run/hal/bus/oob.sock");

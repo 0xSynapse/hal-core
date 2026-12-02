@@ -14,8 +14,8 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-FreeBSD_14-AB2B28?logo=freebsd&logoColor=white" alt="FreeBSD 14" />
-  <img src="https://img.shields.io/badge/Rust-19_Crates-000000?logo=rust&logoColor=white" alt="Rust 19 Crates" />
-  <img src="https://img.shields.io/badge/Tests-73%2F73_Passing-2EA44F" alt="Tests 73/73 Passing" />
+  <img src="https://img.shields.io/badge/Rust-20_Crates-000000?logo=rust&logoColor=white" alt="Rust 20 Crates" />
+  <img src="https://img.shields.io/badge/Tests-82%2F82_Passing-2EA44F" alt="Tests 82/82 Passing" />
   <img src="https://img.shields.io/badge/KVM_E2E-16%2F16-1F6FEB" alt="KVM E2E 16/16" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="Apache-2.0 License" />
 </p>
@@ -372,7 +372,7 @@ Before forwarding any RPC over `LOCAL_PEERCRED`-verified `gateway.sock` to `hal-
   <img src="./assets/diagram-freebsd-architecture.png" alt="How HAL Core Relates to FreeBSD 14 via hal-os-hal" width="100%" />
 </p>
 
-- **Linux / Dev Mode**: Runs all 19 crates, **73/73** offline tests, multi-process daemons, and pairing workflows natively using Linux `SO_PEERCRED` ([`peercred.rs`](./crates/hal-os-hal/src/peercred.rs)) and mock ZFS/Jail/PF backends ([`backends.rs`](./crates/hal-os-hal/src/backends.rs)).
+- **Linux / Dev Mode**: Runs all 20 crates, **82/82** offline tests, multi-process daemons, and pairing workflows natively using Linux `SO_PEERCRED` ([`peercred.rs`](./crates/hal-os-hal/src/peercred.rs)) and mock ZFS/Jail/PF backends ([`backends.rs`](./crates/hal-os-hal/src/backends.rs)).
 - **FreeBSD 14 Fortress Mode**: Switches `hal-os-hal` to native ZFS dual-snapshots, No-IP & VNET Jails, `rctl(8)`, `pf(4)`, `cap_enter(2)`, `chflags(SF_APPEND)`, and `LOCAL_PEERCRED`.
 
 <details>
@@ -412,26 +412,27 @@ cargo clippy --workspace --all-targets --offline -- -D warnings
 </details>
 
 <details>
-<summary><strong>19-Crate Workspace Layout (<code>hal-core/</code>)</strong></summary>
+<summary><strong>20-Crate Workspace Layout (<code>hal-core/</code>)</strong></summary>
 
 ```text
 hal-core/
-├── Cargo.toml                  # 19-crate Rust workspace manifest
+├── Cargo.toml                  # 20-crate Rust workspace manifest
 ├── docs/                       # Detailed architecture, security, protocol & VM specs
 ├── crates/
-│   ├── hal-proto/              # Capabilities, PairingBundle, IpcMessage, ResourceLease, TaintTag, AuditRecord
+│   ├── hal-proto/              # Capabilities, PairingBundle, HarnessRunRecord, IpcMessage, ResourceLease, TaintTag, AuditRecord
 │   ├── hal-os-hal/             # OS traits + FreeBSD backends (ZFS/Jail/PF/Capsicum/RCTL/PeerCred)
-│   ├── hal-bus/                # UDS bus daemon (--serve), Agent Registry, IPC Matrix, transitive tainting & leases
+│   ├── hal-bus/                # UDS bus daemon (--serve), Agent Registry, IPC Matrix, FIFO inbox, transitive tainting & leases
 │   ├── hal-gateway/            # Remote WireGuard/mTLS ingress daemon (--serve), HAL_PEER_KEY_* auto-load, replay defense
 │   ├── hal-bridge/             # Laptop CLI (`pair`, `ping`, `propose`, `mcp`, `demo`)
 │   ├── hal-policy/             # L0/L1/L2 gatekeeper, capability attenuation & taint state machine
 │   ├── hal-audit/              # SHA-256 hash-chained append-only black box
-│   ├── hal-net-broker/         # Secretless HTTPS egress proxy (CurlHttpsTransport), allowlist, DLP & quotas
+│   ├── hal-net-broker/         # Secretless HTTPS egress & UDS proxy daemon (--serve), allowlist, DLP & quotas
 │   ├── hal-workspace/          # ZFS CoW branching & atomic disk/memory dual-snapshots
 │   ├── hal-sandbox/            # Jail + VNET + RCTL ephemeral sandbox orchestrator
 │   ├── hal-watchdog/           # Deterministic anomaly detector & circuit breaker daemon (--serve)
-│   ├── hal-oob/                # Out-of-band REST daemon (--serve), HAL Key PWA, `halctl` (incl. `peer enroll`, `token mint`), virtio-console
+│   ├── hal-oob/                # Out-of-band REST daemon (--serve), HAL Key PWA (`Runs` tab), `halctl` (`peer enroll`, `token mint`, `run`)
 │   ├── hal-brain/              # Unprivileged cognitive runtime & OpenAI-compatible brokered LLM planner
+│   ├── hal-harness/            # Unprivileged 24/7 Zero-Trust Agent Runtime Harness, OpenAI tool loop, stdio MCP client & LocalBrokerHttpBridge
 │   └── hal-adapters/
 │       ├── adapter-netmon/     # PF / pflog0 & libxo network flow telemetry adapter
 │       ├── adapter-vault/      # Encrypted personal data vault adapter (PrivateVault taint)
@@ -446,7 +447,7 @@ hal-core/
 </details>
 
 <details>
-<summary><strong>Roadmap &amp; Milestones (Phases 0–5C Complete · Phase 6 Planned)</strong></summary>
+<summary><strong>Roadmap &amp; Milestones (Phases 0–6B Complete · Phase 6C &amp; Phase 7 Planned)</strong></summary>
 
 - [x] **Phase 0 — KVM Testbed & Spinal Cord**: FreeBSD 14.5 dual-NIC (`mgmt0`/`wan0`), dual-disk (`zroot`/`halpool`) KVM E2E (`16/16` checks), RCTL, encrypted ZFS vault, PF (`user _hal_broker`), and No-IP Jail templates.
 - [x] **Phase 1 — Deterministic Brainstem Core**: `hal-proto`, `hal-os-hal`, `hal-bus`, `hal-policy`, and `hal-audit`.
@@ -456,7 +457,9 @@ hal-core/
 - [x] **Phase 5A — Tri-Node Loop**: Embedded **HAL Key** Mobile PWA in `hal-oob`, laptop crate `hal-bridge` (`mcp` stdio + `demo`), and E2E tests.
 - [x] **Phase 5B — Multi-Process Daemons, HTTPS/LLM Broker & `adapter-digest`**: Real `--serve` daemon loops, `CurlHttpsTransport`, OpenAI-compatible planner, `adapter-digest`, FreeBSD `rc.d/hal_core`, dual-WireGuard `pf.conf`, and `vm/freebsd/phase5b-deploy.sh`.
 - [x] **Phase 5C — One-Command Device Pairing & Token Renewal**: `halctl peer enroll` / `halctl token mint`, `hal-gateway` `HAL_PEER_KEY_<AGENT_UPPER>` auto-discovery, `hal-bridge pair` (`0700`/`0600` strict perms & `peer_proof_key_file`), and multi-process E2E verification (`73/73` tests green).
-- [ ] **Phase 6 — Hardware Adapters (`adapter-mqtt`) & Appliance Image**: Real smart-home MQTT/Matter adapter and unattended FreeBSD 14.5 appliance VM image builder.
+- [x] **Phase 6A + 6B — Zero-Trust 24/7 Agent Runtime Harness (`hal-harness`)**: `hal-net-broker --serve` UDS proxy with authoritative `hal-bus` taint checks, `hal-bus` FIFO agent inboxes & `QueryApproval` ownership checks, durable `RunStore` / `HarnessRunner` multi-turn OpenAI `tools`/`tool_calls` loop, context compaction, stdio MCP client (`UntrustedWeb` auto-stamping), `L2` suspend/resume via **HAL Key** (`Runs` tab & `halctl run`), attenuated sub-agent delegation, `LocalBrokerHttpBridge`, and multi-process E2E verification (`82/82` tests green).
+- [ ] **Phase 6C — Full BYO-Agent Runtime Hosting (`HostedAgentAdapter`)**: Supervised headless hosting for third-party OpenAI-compatible / MCP agent runtimes inside No-IP Jails over `LocalBrokerHttpBridge` and UDS IPC.
+- [ ] **Phase 7 — Hardware Adapters (`adapter-mqtt`) & Appliance Image**: Real smart-home MQTT/Matter adapter and unattended FreeBSD 14.5 appliance VM image builder.
 
 </details>
 

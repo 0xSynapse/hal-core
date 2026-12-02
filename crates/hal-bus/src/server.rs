@@ -8,7 +8,7 @@ use hal_proto::{
     ActionProposal, AgentAuthKind, AgentPrincipal, AgentStatusEntry, ApprovalStatus, EventEnvelope,
     IpcMessage, PendingApproval, PolicyDecision, SystemMode, TaintTag, TrustDomain,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -57,6 +57,7 @@ pub struct HalBusState {
     pub registry: AgentRegistry,
     pub leases: LeaseArbiter,
     pub approvals: BTreeMap<String, PendingApproval>,
+    pub inboxes: BTreeMap<String, VecDeque<IpcMessage>>,
     pub audit: AuditLog,
 }
 
@@ -69,6 +70,7 @@ impl HalBusState {
             registry: AgentRegistry::default(),
             leases: LeaseArbiter::default(),
             approvals: BTreeMap::new(),
+            inboxes: BTreeMap::new(),
             audit,
         }
     }
@@ -259,6 +261,11 @@ impl HalBusState {
                     &message.propagated_taints,
                 );
                 message.propagated_taints = combined.clone();
+                let inbox = self.inboxes.entry(message.to_agent.clone()).or_default();
+                if inbox.len() >= 256 {
+                    inbox.pop_front();
+                }
+                inbox.push_back(message.clone());
                 self.record_audit(AuditInput {
                     ts_ms: message.ts_ms,
                     principal,
@@ -726,6 +733,39 @@ impl HalBusState {
                     approval: Box::new(updated),
                 }
             }
+            BusRequest::QueryApproval { approval_id } => {
+                let Some(entry) = self.approvals.get(&approval_id) else {
+                    return BusResponse::ApprovalStatus { approval: None };
+                };
+                if !binding.is_oob
+                    && !binding.is_watchdog
+                    && entry.principal.agent_id != principal.agent_id
+                {
+                    return BusResponse::Error {
+                        code: "UNAUTHORIZED".to_string(),
+                        reason: format!(
+                            "agent '{}' cannot query approval '{}' belonging to '{}'",
+                            principal.agent_id, approval_id, entry.principal.agent_id
+                        ),
+                    };
+                }
+                BusResponse::ApprovalStatus {
+                    approval: Some(Box::new(entry.clone())),
+                }
+            }
+            BusRequest::PollInbox { max_items } => {
+                let limit = max_items.clamp(1, 64);
+                let mut messages = Vec::new();
+                if let Some(inbox) = self.inboxes.get_mut(&principal.agent_id) {
+                    while messages.len() < limit {
+                        let Some(msg) = inbox.pop_front() else {
+                            break;
+                        };
+                        messages.push(msg);
+                    }
+                }
+                BusResponse::InboxMessages { messages }
+            }
             BusRequest::RevokeAgent {
                 target_agent_id,
                 reason,
@@ -959,5 +999,181 @@ fn handle_connection(
         if write_frame(&mut stream, &resp).is_err() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hal_policy::PolicyConfig;
+    use hal_proto::{sign_token, CapabilityToken, RiskTier};
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    fn mk_binding(agent_id: &str, domain: TrustDomain, is_oob: bool) -> EndpointBinding {
+        EndpointBinding {
+            principal: AgentPrincipal {
+                agent_id: agent_id.to_string(),
+                trust_domain: domain,
+                auth_kind: AgentAuthKind::LocalNoIpJail,
+                parent_agent_id: None,
+                peer_cred_or_cert_fp: "unbound".to_string(),
+            },
+            expected_uid: None,
+            is_oob,
+            is_watchdog: false,
+            is_gateway: false,
+        }
+    }
+
+    #[test]
+    fn query_approval_enforces_ownership_and_poll_inbox_drains_fifo() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let audit_path = std::env::temp_dir().join(format!(
+            "hal_bus_srv_unit_{}_{}.jsonl",
+            std::process::id(),
+            nanos % 1_000_000_000
+        ));
+        let matrix = IpcMatrix::from_file(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/policy/ipc-matrix.toml"),
+        )
+        .unwrap();
+        let audit = AuditLog::open(&audit_path).unwrap();
+        let secret = b"hal-bus-unit-secret".to_vec();
+        let mut state = HalBusState::new(
+            PolicyEngine::new(PolicyConfig {
+                token_secret: secret.clone(),
+            }),
+            matrix,
+            audit,
+        );
+
+        let cred = PeerCred {
+            uid: 1000,
+            gid: 1000,
+            pid: None,
+            groups: Vec::new(),
+        };
+        let coder = mk_binding("agent-coder", TrustDomain::WorkspaceWorker, false);
+        let netsec = mk_binding("agent-netsec", TrustDomain::ResidentCore, false);
+        let oob = mk_binding("hal-oob", TrustDomain::ResidentCore, true);
+
+        let mut tok = CapabilityToken {
+            token_id: "tok_coder_l2".to_string(),
+            subject_agent_id: "agent-coder".to_string(),
+            path_patterns: vec!["/habitat/**".to_string()],
+            allowed_ops: vec!["lock".to_string()],
+            max_risk_tier: RiskTier::L2IrreversibleOrExternal,
+            delegation_depth: 0,
+            max_delegation_depth: 1,
+            expires_at_ms: 9_999_999_999_999,
+            rate_limit_per_min: 60,
+            token_budget: None,
+            hmac_sha256: String::new(),
+        };
+        sign_token(&mut tok, &secret);
+
+        let approval_id = match state.handle_request(
+            &coder,
+            &cred,
+            BusRequest::SubmitProposal {
+                proposal: ActionProposal {
+                    proposal_id: "prop_l2_1".to_string(),
+                    episode_id: "ep_1".to_string(),
+                    agent_id: "agent-coder".to_string(),
+                    cap_token: tok,
+                    target_path: "/habitat/entry/lock".to_string(),
+                    action: "lock".to_string(),
+                    args: serde_json::json!({"locked": true}),
+                    reason: "test approval queue".to_string(),
+                    trigger_event_ids: Vec::new(),
+                },
+                now_ms: 1_000,
+            },
+        ) {
+            BusResponse::ProposalDecision {
+                decision: PolicyDecision::RequireApproval { approval_id, .. },
+            } => approval_id,
+            other => panic!("expected RequireApproval, got {other:?}"),
+        };
+
+        // Other agent denied querying coder's approval
+        let denied = state.handle_request(
+            &netsec,
+            &cred,
+            BusRequest::QueryApproval {
+                approval_id: approval_id.clone(),
+            },
+        );
+        assert!(matches!(denied, BusResponse::Error { code, .. } if code == "UNAUTHORIZED"));
+
+        // Owner and OOB can both query
+        assert!(matches!(
+            state.handle_request(
+                &coder,
+                &cred,
+                BusRequest::QueryApproval {
+                    approval_id: approval_id.clone(),
+                },
+            ),
+            BusResponse::ApprovalStatus { approval: Some(a) } if a.status == ApprovalStatus::Pending
+        ));
+        let _ = state.handle_request(
+            &oob,
+            &cred,
+            BusRequest::ResolveApproval {
+                approval_id: approval_id.clone(),
+                approve: true,
+                note: "ok".to_string(),
+                now_ms: 1_010,
+            },
+        );
+        assert!(matches!(
+            state.handle_request(
+                &coder,
+                &cred,
+                BusRequest::QueryApproval { approval_id },
+            ),
+            BusResponse::ApprovalStatus { approval: Some(a) } if a.status == ApprovalStatus::Approved
+        ));
+
+        // IPC delivery queues into recipient inbox and PollInbox drains FIFO
+        let msg = IpcMessage {
+            msg_id: "ipc_1".to_string(),
+            from_agent: "agent-coder".to_string(),
+            to_agent: "agent-netsec".to_string(),
+            ts_ms: 1_020,
+            propagated_taints: BTreeSet::new(),
+            schema_id: "dependency_check.v1".to_string(),
+            payload: serde_json::json!({"crate": "hal-harness"}),
+        };
+        assert!(matches!(
+            state.handle_request(
+                &coder,
+                &cred,
+                BusRequest::SendIpc {
+                    message: msg,
+                    from_episode_id: "ep_1".to_string(),
+                    to_episode_id: "ep_2".to_string(),
+                },
+            ),
+            BusResponse::IpcDelivered { .. }
+        ));
+        match state.handle_request(&netsec, &cred, BusRequest::PollInbox { max_items: 10 }) {
+            BusResponse::InboxMessages { messages } => {
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0].msg_id, "ipc_1");
+            }
+            other => panic!("expected InboxMessages, got {other:?}"),
+        }
+        match state.handle_request(&netsec, &cred, BusRequest::PollInbox { max_items: 10 }) {
+            BusResponse::InboxMessages { messages } => assert!(messages.is_empty()),
+            other => panic!("expected empty InboxMessages, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_file(audit_path);
     }
 }

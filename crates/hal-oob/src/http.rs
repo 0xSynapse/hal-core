@@ -248,7 +248,12 @@ fn error_status_for_oob(err: &OobError) -> (u16, &'static str, String, String) {
             (status.0, status.1, code.clone(), reason.clone())
         }
         OobError::InvalidConfig { code, reason } => {
-            (400, "Bad Request", (*code).to_string(), reason.clone())
+            let (status, text) = match *code {
+                "RUN_NOT_FOUND" => (404, "Not Found"),
+                "RUN_ALREADY_TERMINAL" => (409, "Conflict"),
+                _ => (400, "Bad Request"),
+            };
+            (status, text, (*code).to_string(), reason.clone())
         }
         other => (500, "Internal Server Error", "OOB_ERROR".into(), other.to_string()),
     }
@@ -283,6 +288,7 @@ fn route_request(ctrl: &OobController, req: &ParsedHttpRequest) -> (u16, &'stati
         ("GET", "/api/v1/approvals") => ctrl
             .list_approvals()
             .map(|approvals| json!({"approvals": approvals})),
+        ("GET", "/api/v1/runs") => ctrl.list_runs().map(|runs| json!({"runs": runs})),
         ("GET", "/api/v1/audit/verify") => ctrl.verify_audit().map(|r| {
             json!({
                 "record_count": r.record_count,
@@ -408,6 +414,28 @@ fn route_request(ctrl: &OobController, req: &ParsedHttpRequest) -> (u16, &'stati
                     404,
                     "Not Found",
                     json!({"code": "NOT_FOUND", "reason": format!("unknown approval route '{p}'")}),
+                );
+            }
+        }
+        ("POST", p) if p.starts_with("/api/v1/runs/") => {
+            let tail = &p["/api/v1/runs/".len()..];
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let now_ms = now_unix_ms();
+            if let Some(id) = tail.strip_suffix("/cancel") {
+                let reason = body
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("cancelled via hal-oob");
+                ctrl.cancel_run(id, reason, now_ms)
+                    .map(|run| json!({"run": run}))
+            } else {
+                return (
+                    404,
+                    "Not Found",
+                    json!({"code": "NOT_FOUND", "reason": format!("unknown run route '{p}'")}),
                 );
             }
         }

@@ -19,6 +19,7 @@ members = [
     "crates/hal-adapters/adapter-work",
     "crates/hal-adapters/adapter-digest",
     "crates/hal-brain",
+    "crates/hal-harness",
     "tests/redteam",
 ]
 
@@ -52,3 +53,4 @@ adapter-vault = { path = "crates/hal-adapters/adapter-vault" }
 adapter-work = { path = "crates/hal-adapters/adapter-work" }
 adapter-digest = { path = "crates/hal-adapters/adapter-digest" }
 hal-brain = { path = "crates/hal-brain" }
+hal-harness = { path = "crates/hal-harness" }

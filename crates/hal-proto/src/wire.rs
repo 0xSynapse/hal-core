@@ -76,6 +76,12 @@ pub enum BusRequest {
         note: String,
         now_ms: u64,
     },
+    QueryApproval {
+        approval_id: String,
+    },
+    PollInbox {
+        max_items: usize,
+    },
     RevokeAgent {
         target_agent_id: String,
         reason: String,
@@ -163,6 +169,12 @@ pub enum BusResponse {
     },
     ApprovalResolved {
         approval: Box<PendingApproval>,
+    },
+    ApprovalStatus {
+        approval: Option<Box<PendingApproval>>,
+    },
+    InboxMessages {
+        messages: Vec<IpcMessage>,
     },
     AgentRevoked {
         agent_id: String,

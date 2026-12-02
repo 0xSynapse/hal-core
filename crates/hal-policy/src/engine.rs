@@ -482,6 +482,17 @@ fn classify_target(
         return Ok((tier, taints, false));
     }
 
+    if matches_prefix(target_path, "/mcp") {
+        taints.insert(TaintTag::UntrustedWeb);
+        taints.insert(TaintTag::UntrustedMsg);
+        let tier = if is_read_action(action) || action == "mcp_call" {
+            RiskTier::L1ReversibleCow
+        } else {
+            RiskTier::L2IrreversibleOrExternal
+        };
+        return Ok((tier, taints, false));
+    }
+
     Err((
         "UNKNOWN_NAMESPACE_PATH",
         format!("unrecognized Habitat namespace path '{target_path}'"),

@@ -274,6 +274,7 @@ pub const HAL_KEY_INDEX_HTML: &str = r##"<!DOCTYPE html>
       </div>
 
       <div id="tab-approvals" class="tab-panel"></div>
+      <div id="tab-runs" class="tab-panel hidden"></div>
       <div id="tab-agents" class="tab-panel hidden"></div>
       <div id="tab-mode" class="tab-panel hidden"></div>
       <div id="tab-audit" class="tab-panel hidden"></div>
@@ -282,6 +283,7 @@ pub const HAL_KEY_INDEX_HTML: &str = r##"<!DOCTYPE html>
 
   <nav id="tabBar" class="tabs hidden">
     <button type="button" data-tab="approvals" class="active">Approvals</button>
+    <button type="button" data-tab="runs">Runs</button>
     <button type="button" data-tab="agents">Agents</button>
     <button type="button" data-tab="mode">Mode</button>
     <button type="button" data-tab="audit">Audit</button>
@@ -297,6 +299,7 @@ pub const HAL_KEY_INDEX_HTML: &str = r##"<!DOCTYPE html>
         timer: null,
         status: null,
         approvals: [],
+        runs: [],
         agents: [],
         systemMode: "Autonomous",
         auditRecords: [],
@@ -400,14 +403,16 @@ pub const HAL_KEY_INDEX_HTML: &str = r##"<!DOCTYPE html>
       async function refreshAll(quiet) {
         if (!state.token) return;
         try {
-          const [status, approvals, agents, audit] = await Promise.all([
+          const [status, approvals, runs, agents, audit] = await Promise.all([
             api("GET", "/api/v1/status"),
             api("GET", "/api/v1/approvals"),
+            api("GET", "/api/v1/runs"),
             api("GET", "/api/v1/agents"),
             api("GET", "/api/v1/audit/records?after_seq=0")
           ]);
           state.status = status;
           state.approvals = approvals.approvals || [];
+          state.runs = runs.runs || [];
           state.agents = agents.agents || [];
           state.systemMode = agents.system_mode || status.system_mode || "Autonomous";
           state.auditRecords = audit.records || [];
@@ -695,8 +700,61 @@ pub const HAL_KEY_INDEX_HTML: &str = r##"<!DOCTYPE html>
         root.appendChild(listCard);
       }
 
+      function runStatusText(status) {
+        if (typeof status === "string") return status;
+        if (status && status.WaitingApproval) return "WaitingApproval(" + status.WaitingApproval.approval_id + ")";
+        return JSON.stringify(status || "Unknown");
+      }
+
+      function renderRuns() {
+        const root = $("tab-runs");
+        root.textContent = "";
+        if (state.runs.length === 0) {
+          root.appendChild(el("div", { class: "card" }, el("p", { class: "muted" }, "No harness runs recorded.")));
+          return;
+        }
+        for (const r of state.runs) {
+          const stText = runStatusText(r.status);
+          const isTerminal = ["Completed", "Failed", "Cancelled", "Frozen", "RolledBack"].includes(stText);
+          const card = el("div", { class: "card" },
+            el("div", { class: "row", style: "justify-content:space-between;" },
+              el("h2", { class: "mono" }, r.run_id),
+              el("span", { class: "pill " + (stText === "Completed" ? "ok" : isTerminal ? "bad" : "warn") }, stText)
+            ),
+            el("div", { class: "kv" },
+              el("b", null, "Agent"), el("span", { class: "mono" }, r.agent_id),
+              el("b", null, "Steps"), el("span", { class: "mono" }, String(r.step_count || 0) + " / " + String(r.max_steps || 0)),
+              el("b", null, "Taints"), el("span", { class: "mono muted" }, (r.taints || []).join(", ") || "none"),
+              el("b", null, "Prompt"), el("span", null, r.prompt || "")
+            )
+          );
+          if (r.final_output) {
+            card.appendChild(el("p", { class: "muted", style: "margin-top:6px;" }, "Output: " + r.final_output));
+          }
+          if (r.last_error) {
+            card.appendChild(el("p", { style: "color:var(--bad);margin-top:6px;" }, r.last_error));
+          }
+          if (!isTerminal) {
+            card.appendChild(el("div", { class: "row", style: "margin-top:10px;" },
+              el("button", {
+                class: "danger small",
+                type: "button",
+                onClick: async () => {
+                  try {
+                    await api("POST", "/api/v1/runs/" + encodeURIComponent(r.run_id) + "/cancel", { reason: "cancelled from HAL Key" });
+                    showBanner("Cancelled run " + r.run_id, true);
+                    await refreshAll(true);
+                  } catch (e) { showBanner(e.message, false); }
+                }
+              }, "Cancel Run")
+            ));
+          }
+          root.appendChild(card);
+        }
+      }
+
       function renderActiveTab() {
-        for (const name of ["approvals", "agents", "mode", "audit"]) {
+        for (const name of ["approvals", "runs", "agents", "mode", "audit"]) {
           const panel = $("tab-" + name);
           if (name === state.tab) panel.classList.remove("hidden");
           else panel.classList.add("hidden");
@@ -705,6 +763,7 @@ pub const HAL_KEY_INDEX_HTML: &str = r##"<!DOCTYPE html>
           btn.classList.toggle("active", btn.getAttribute("data-tab") === state.tab);
         });
         if (state.tab === "approvals") renderApprovals();
+        else if (state.tab === "runs") renderRuns();
         else if (state.tab === "agents") renderAgents();
         else if (state.tab === "mode") renderMode();
         else renderAudit();

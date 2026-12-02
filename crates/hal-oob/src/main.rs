@@ -10,6 +10,7 @@ fn main() -> ExitCode {
     let mut bind_addr: Option<String> = None;
     let mut bus_socket: Option<PathBuf> = None;
     let mut audit_log: Option<PathBuf> = None;
+    let mut runs_dir: Option<PathBuf> = None;
     let mut token: Option<String> = None;
     let mut check_only = false;
     let mut serve = false;
@@ -28,6 +29,10 @@ fn main() -> ExitCode {
             }
             "--audit-log" if i + 1 < args.len() => {
                 audit_log = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--runs-dir" if i + 1 < args.len() => {
+                runs_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--token" if i + 1 < args.len() => {
@@ -54,7 +59,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: hal-oob --bind <addr> --bus-socket <path> --audit-log <path> [--token <secret>] [--serve] [--duration-ms <ms>] [--check]"
+                    "Usage: hal-oob --bind <addr> --bus-socket <path> --audit-log <path> [--runs-dir <dir>] [--token <secret>] [--serve] [--duration-ms <ms>] [--check]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -94,7 +99,11 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let ctrl = Arc::new(OobController::new(bus, audit));
+    let mut ctrl = OobController::new(bus, audit);
+    if let Some(dir) = runs_dir {
+        ctrl = ctrl.with_runs_dir(dir);
+    }
+    let ctrl = Arc::new(ctrl);
     let mut handle = match OobHttpServer::spawn(addr, auth_token, ctrl) {
         Ok(h) => h,
         Err(e) => {

@@ -3,7 +3,9 @@ use hal_bus::BusClient;
 use hal_os_hal::{HalOsError, WorkspaceBackend};
 use hal_proto::wire::{BusRequest, BusResponse};
 use hal_proto::{
-    AgentStatusEntry, AuditRecord, PendingApproval, ResourceLease, SystemMode, GENESIS_PREV_HASH,
+    is_valid_agent_id, is_valid_run_id, random_hex_bytes, AgentStatusEntry, AuditRecord,
+    HarnessRunRecord, HarnessRunStatus, PendingApproval, ResourceLease, SystemMode,
+    GENESIS_PREV_HASH,
 };
 use hal_workspace::LocalDirWorkspaceBackend;
 use serde::{Deserialize, Serialize};
@@ -69,6 +71,7 @@ pub struct OobStatusSummary {
 pub struct OobController {
     bus_oob_socket: PathBuf,
     audit_path: PathBuf,
+    runs_dir: Option<PathBuf>,
 }
 
 impl OobController {
@@ -77,7 +80,19 @@ impl OobController {
         Self {
             bus_oob_socket: bus_oob_socket.as_ref().to_path_buf(),
             audit_path: audit_path.as_ref().to_path_buf(),
+            runs_dir: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_runs_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.runs_dir = Some(dir.as_ref().to_path_buf());
+        self
+    }
+
+    #[must_use]
+    pub fn runs_dir(&self) -> Option<&Path> {
+        self.runs_dir.as_deref()
     }
 
     #[must_use]
@@ -246,6 +261,155 @@ impl OobController {
         backend.rollback_dual_snapshot(&ws_ds, &mem_ds, tag)?;
         Ok(())
     }
+
+    pub fn list_runs(&self) -> Result<Vec<HarnessRunRecord>, OobError> {
+        let Some(ref dir) = self.runs_dir else {
+            return Ok(Vec::new());
+        };
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut runs = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".json") || name.ends_with(".transcript.json") {
+                continue;
+            }
+            if !path.is_file() {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path)?;
+            if let Ok(rec) = serde_json::from_str::<HarnessRunRecord>(&raw) {
+                runs.push(rec);
+            }
+        }
+        runs.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.run_id.cmp(&b.run_id))
+        });
+        Ok(runs)
+    }
+
+    pub fn get_run(&self, run_id: &str) -> Result<HarnessRunRecord, OobError> {
+        if !is_valid_run_id(run_id) {
+            return Err(OobError::InvalidConfig {
+                code: "INVALID_RUN_ID",
+                reason: format!("invalid run_id '{run_id}'"),
+            });
+        }
+        let dir = self.runs_dir.as_deref().ok_or_else(|| OobError::InvalidConfig {
+            code: "RUNS_DIR_UNCONFIGURED",
+            reason: "runs_dir is not configured on OobController".to_string(),
+        })?;
+        let path = dir.join(format!("{run_id}.json"));
+        if !path.exists() {
+            return Err(OobError::InvalidConfig {
+                code: "RUN_NOT_FOUND",
+                reason: format!("run '{run_id}' not found"),
+            });
+        }
+        let raw = std::fs::read_to_string(&path)?;
+        serde_json::from_str(&raw).map_err(|e| OobError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))
+    }
+
+    pub fn submit_run(
+        &self,
+        agent_id: &str,
+        prompt: &str,
+        episode_id: Option<&str>,
+        max_steps: u32,
+        now_ms: u64,
+    ) -> Result<HarnessRunRecord, OobError> {
+        if !is_valid_agent_id(agent_id) {
+            return Err(OobError::InvalidConfig {
+                code: "INVALID_AGENT_ID",
+                reason: format!("invalid agent_id '{agent_id}'"),
+            });
+        }
+        if prompt.trim().is_empty() {
+            return Err(OobError::InvalidConfig {
+                code: "EMPTY_PROMPT",
+                reason: "run prompt cannot be empty".to_string(),
+            });
+        }
+        if max_steps == 0 {
+            return Err(OobError::InvalidConfig {
+                code: "INVALID_MAX_STEPS",
+                reason: "max_steps must be greater than zero".to_string(),
+            });
+        }
+        let dir = self.runs_dir.as_deref().ok_or_else(|| OobError::InvalidConfig {
+            code: "RUNS_DIR_UNCONFIGURED",
+            reason: "runs_dir is not configured".to_string(),
+        })?;
+        std::fs::create_dir_all(dir)?;
+        let nonce = random_hex_bytes(3)?;
+        let run_id = format!("run-{now_ms}-{nonce}");
+        let ep = episode_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| format!("ep_{run_id}"), str::to_string);
+        let rec = HarnessRunRecord {
+            run_id: run_id.clone(),
+            parent_run_id: None,
+            agent_id: agent_id.to_string(),
+            episode_id: ep,
+            prompt: prompt.to_string(),
+            status: HarnessRunStatus::Queued,
+            step_count: 0,
+            max_steps,
+            tool_calls_count: 0,
+            taints: Default::default(),
+            pending_approval_id: None,
+            final_output: None,
+            last_error: None,
+            snapshot_tag: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        write_run_atomic(dir, &rec)?;
+        Ok(rec)
+    }
+
+    pub fn cancel_run(
+        &self,
+        run_id: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<HarnessRunRecord, OobError> {
+        let mut rec = self.get_run(run_id)?;
+        if rec.status.is_terminal() {
+            return Err(OobError::InvalidConfig {
+                code: "RUN_ALREADY_TERMINAL",
+                reason: format!("run '{run_id}' is already {}", rec.status.as_label()),
+            });
+        }
+        let dir = self.runs_dir.as_deref().ok_or_else(|| OobError::InvalidConfig {
+            code: "RUNS_DIR_UNCONFIGURED",
+            reason: "runs_dir is not configured".to_string(),
+        })?;
+        rec.status = HarnessRunStatus::Cancelled;
+        rec.pending_approval_id = None;
+        rec.last_error = Some(reason.to_string());
+        rec.updated_at_ms = now_ms;
+        write_run_atomic(dir, &rec)?;
+        Ok(rec)
+    }
+}
+
+fn write_run_atomic(dir: &Path, rec: &HarnessRunRecord) -> Result<(), OobError> {
+    let json = serde_json::to_vec_pretty(rec)
+        .map_err(|e| OobError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+    let target = dir.join(format!("{}.json", rec.run_id));
+    let tmp = dir.join(format!(".{}.json.tmp-{}", rec.run_id, std::process::id()));
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, &target)?;
+    Ok(())
 }
 
 fn unexpected_bus(resp: BusResponse) -> OobError {

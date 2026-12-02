@@ -192,6 +192,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "hal-harness"
+version = "0.1.0"
+dependencies = [
+ "adapter-vault",
+ "hal-audit",
+ "hal-brain",
+ "hal-bus",
+ "hal-net-broker",
+ "hal-oob",
+ "hal-os-hal",
+ "hal-policy",
+ "hal-proto",
+ "hal-workspace",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hal-net-broker"
 version = "0.1.0"
 dependencies = [
@@ -199,6 +217,7 @@ dependencies = [
  "hal-os-hal",
  "hal-policy",
  "hal-proto",
+ "libc",
  "serde",
  "serde_json",
  "toml",
